@@ -1,0 +1,325 @@
+#/**
+# * @author مۇختەرجان مەخمۇت Dream-Lab/Meshel tech
+# * @email dream-1ab@outlook.com
+# * @create date 2026-01-16 17:26:15
+# * @modify date 2026-01-16 17:26:15
+# * @desc [description]
+#*/
+
+from torch.nn import Module, Linear, RMSNorm, ModuleList
+from torch.types import Tensor, Size
+import torch
+from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+from flash_attn.layers.rotary import RotaryEmbedding, apply_rotary_emb
+from typing import Optional, Tuple, Union
+import torch.nn.functional as F
+from flash_attn.modules.mha import MHA
+
+from dataclasses import dataclass
+
+@dataclass
+class SelfAttentionLayerTrainArgs:
+    """
+    Transformer decoder layer arguments during training.
+    """
+    layer_input: Tensor #shape: 2D bf16/fp16 Tensor: [T, d_model]
+    cu_seq_lens: Tensor #shape: 1D int32 Tensor: [T + 1]
+    position_ids: Tensor #shape: 1D int32 Tensor: [T]
+    max_seq_lens: int #maximum seq len in batch. this will be used to configure kernels of flash attention before launching.
+
+@dataclass
+class SelfAttentionLayerInferenceArgs:
+    layer_input: Tensor #shape: 3D bf16/fp16 tensor: [N, T, d_model]
+
+@dataclass
+class KVCache:
+    q_cache: Tensor
+    v_cache: Tensor
+    cache_seqlens: Tensor
+
+def apply_rotary_emb_torch(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    """
+    Apply RoPE using pure PyTorch operations with automatic shape broadcasting.
+    
+    Arguments:
+        x: [Total_Tokens, Heads, Head_Dim]
+        cos: [Total_Tokens, Head_Dim] OR [Total_Tokens, Head_Dim // 2]
+        sin: [Total_Tokens, Head_Dim] OR [Total_Tokens, Head_Dim // 2]
+    """
+    head_dim = x.shape[-1]
+    cos_dim = cos.shape[-1]
+    
+    # 1. Automatic Expansion (The Fix)
+    # If the cache only stores half the dimensions (common optimization),
+    # we repeat it once to match the full head dimension.
+    # Logic: For 'interleaved=False' (Llama style), the first half and second half 
+    # of the vector use the exact same frequencies.
+    if cos_dim == head_dim // 2:
+        cos = torch.cat([cos, cos], dim=-1)
+        sin = torch.cat([sin, sin], dim=-1)
+
+    # 2. Reshape for Broadcasting
+    # x is [Total, Heads, Dim]
+    # cos is [Total, Dim] -> We need [Total, 1, Dim] to multiply across all heads
+    cos = cos.unsqueeze(1)
+    sin = sin.unsqueeze(1)
+
+    # 3. Rotate Half (Llama Style)
+    # [-x2, x1]
+    x1 = x[..., :head_dim // 2]
+    x2 = x[..., head_dim // 2:]
+    rotated_x = torch.cat((-x2, x1), dim=-1)
+
+    # 4. Final Math
+    # Standard RoPE formula: x * cos + rotate(x) * sin
+    return (x * cos) + (rotated_x * sin)
+
+class MultiHeadSelfAttention(Module):
+    def __init__(self, d_model: int, n_head: int, is_causal: bool, max_seq_length: int, rope_base: int = 10000, scale_base: Optional[float] = None, train_attention_dropout_p: float = 0.1):
+        super().__init__()
+
+        self.n_head = n_head
+        self.d_model = d_model
+        self.max_seq_length = max_seq_length
+        self.is_causal = is_causal
+        self.train_attention_dropout_p = train_attention_dropout_p
+
+        assert d_model % n_head == 0, "the d_model must be multiple of n_heads"
+        self.d_head = d_model // n_head
+
+        self.qkv_proj = Linear(in_features=d_model, out_features=self.d_head * n_head * 3, bias=False) #qkv projector.
+        self.o_proj = Linear(in_features=d_model, out_features=d_model, bias=False)
+
+
+        rope_embedding = RotaryEmbedding(dim=self.d_head, base=rope_base, scale_base=scale_base) #we use this as cos, sin cache manager.
+        rope_embedding._update_cos_sin_cache(self.max_seq_length) #Cache cos, sin used to apply rope during forward.
+        # 2. THE FIX: Force Registration
+        # We delete the attribute and re-register it as a Persistent Buffer.
+        # This tells PyTorch: "This tensor belongs to the model. Move it when I say model.cuda()"
+        cos_cached = rope_embedding._cos_cached
+        sin_cached = rope_embedding._sin_cached
+        # We manually register them into the SUB-MODULE (rope_embedding)
+        self.register_buffer('_cos_cached', cos_cached, persistent=False)
+        self.register_buffer('_sin_cached', sin_cached, persistent=False)
+
+    def forward(self, layer_input: Tensor, cu_seq_lens: Tensor, position_ids: Tensor):
+        return self.forward_(SelfAttentionLayerTrainArgs(
+            layer_input=layer_input,
+            cu_seq_lens=cu_seq_lens,
+            position_ids=position_ids,
+            max_seq_lens=self.max_seq_length
+        ))
+    
+    def forward_(self, input: Union[SelfAttentionLayerTrainArgs, SelfAttentionLayerInferenceArgs]) -> Tensor:
+        """
+        Forward of attention layer
+        
+        :param self: Multi head attention
+        :param layer_input: [seq_length, d_model] we will use 2D packed tensors. not standard [N, T, d_model] one which requires padding.
+        :type layer_input: Tensor
+        :param cu_seq_lengths: [T + 1] 1D int32/int64 tensor indicates the range of each sequence in layer_input
+        :type cu_seq_lengths: Tensor
+        :param positions: [T] 1D int32/int64 long tensor indicates the position of each token in each sentence.
+        :type positions: Tensor
+        :return: layer output after multi head self attention.
+        :rtype: Tensor
+        """
+        assert isinstance(input, SelfAttentionLayerTrainArgs) or isinstance(input, SelfAttentionLayerInferenceArgs)
+        
+        #Train mode
+        if isinstance(input, SelfAttentionLayerTrainArgs):
+            layer_input = input.layer_input
+            cu_seq_lengths = input.cu_seq_lens
+            position_ids = input.position_ids
+
+            assert layer_input.dim() == 2, "the layer input must be 2D tensor where first dimension is the total number of tokens along BATCH and second dimension is the feature dimension."
+            assert cu_seq_lengths.dtype == torch.int32
+            assert position_ids.dim() == 1 and position_ids.shape[0] == layer_input.shape[0] and position_ids.dtype in [torch.int32, torch.int64]
+            # assert positions.dim() == 1 and positions.shape[0] == layer_input.shape[0], "position indices length must match to layer_input"
+            
+            T = layer_input.shape[0]
+            #shape of layer input: [T, d_model]
+            qkv_flat: Tensor = self.qkv_proj(layer_input)
+            #shape of _qkv: [T, 3 * n_head * d_head]
+            assert qkv_flat.shape == Size([T, 3 * self.n_head * self.d_head])
+            qkv: Tensor = qkv_flat.reshape([T, 3, self.n_head, self.d_head]) #where 2nd dimension represents q: 0, k: 1, v: 2
+            #shape of qkv: [T, 3, n_head, d_head]
+            assert qkv.shape == Size([T, 3, self.n_head, self.d_head])
+
+            # if self.rope_embedding._cos_cached.device != layer_input.device:
+            #     self.rope_embedding._update_cos_sin_cache(self.max_seq_length, layer_input.device, dtype=layer_input.dtype)
+
+            _cos_cached, _sin_cached = self._cos_cached, self._sin_cached
+            cos, sin = _cos_cached[position_ids], _sin_cached[position_ids]
+            
+            cos: Tensor
+            sin: Tensor
+
+            #We use max sequence length to avoid graph optimization break.
+            # roped_q: Tensor = apply_rotary_emb(qkv[:, 0, :, :], cos=cos, sin=sin, interleaved=False, inplace=False, seqlen_offsets=0, cu_seqlens=cu_seq_lengths, max_seqlen=self.max_seq_length)
+            # roped_k: Tensor = apply_rotary_emb(qkv[:, 1, :, :], cos=cos, sin=sin, interleaved=False, inplace=False, seqlen_offsets=0, cu_seqlens=cu_seq_lengths, max_seqlen=self.max_seq_length)
+
+            q, k = (
+                qkv[:, 0, :, :],
+                qkv[:, 1, :, :]
+            )
+            assert q.is_contiguous() and k.is_contiguous(), "Query and Key needs to be contiguous memory."
+            roped_q: Tensor = apply_rotary_emb_torch(q, cos, sin)
+            roped_k: Tensor = apply_rotary_emb_torch(k, cos, sin)
+            
+            v: Tensor = qkv[:, 2, :, :]
+
+            # max_seq_length_in_batch = (cu_seq_lengths[1:] - cu_seq_lengths[:-1]).max()
+            
+            attention_output: Tensor = flash_attn_varlen_func(
+                q=roped_q,
+                k=roped_k,
+                v=v,
+                cu_seqlens_q=cu_seq_lengths,
+                cu_seqlens_k=cu_seq_lengths,
+                # max_seqlen_q=max_seq_length_in_batch,
+                # max_seqlen_k=max_seq_length_in_batch,
+                max_seqlen_q=self.max_seq_length,
+                max_seqlen_k=self.max_seq_length,
+                dropout_p=self.train_attention_dropout_p if self.training else 0,
+                causal=self.is_causal,
+            )
+            #shape of attention output: [T, n_head, d_head]
+            layer_output: Tensor = self.o_proj(attention_output.view(T, self.d_model))
+            return layer_output
+    
+    def generate_kv_cache(self, batch: int, max_seq_len: int) -> KVCache:
+        # shape: (batch, max_seqlen, nheads_k, head_dim)
+        return KVCache(
+            q_cache=torch.zeros((batch, max_seq_len, self.n_head, self.d_head), dtype=self.qkv_proj.weight.dtype, device=self.qkv_proj.weight.device),
+            k_cache=torch.zeros((batch, max_seq_len, self.n_head, self.d_head), dtype=self.qkv_proj.weight.dtype, device=self.qkv_proj.weight.device),
+            cache_seqlens=torch.zeros((batch), dtype=torch.int32, device=self.qkv_proj.weight.device)
+        )
+
+
+class MultiHeadCrossAttention(Module):
+    def __init__(self, d_model: int, n_head: int, max_seq_length: int, train_attention_dropout_p: float = 0.1):
+        super().__init__()
+
+        self.n_head = n_head
+        self.d_model = d_model
+        self.max_seq_length = max_seq_length
+        self.train_attention_dropout_p = train_attention_dropout_p
+
+        assert d_model % n_head == 0, "the d_model must be multiple of n_heads"
+        self.d_head = d_model // n_head
+
+        self.decoder_q_proj = Linear(in_features=d_model, out_features=self.d_head * n_head * 1, bias=False) #decoder q projector
+        self.encoder_kv_proj = Linear(in_features=d_model, out_features=self.d_head * n_head * 2, bias=False) #encoder kv projector
+        self.o_proj = Linear(in_features=d_model, out_features=d_model, bias=False)
+    
+    def forward(self, layer_input: Tensor, memory_input: Tensor, layer_cu_seq_lengths: Tensor, memory_cu_seq_lengths: Tensor) -> Tensor:
+
+        assert layer_input.dim() == 2, "the layer input must be 2D tensor where first dimension is the total number of tokens along BATCH and second dimension is the feature dimension."
+        assert layer_cu_seq_lengths.dtype == torch.int32
+        
+        T_DECODER = layer_input.shape[0]
+        T_ENCODER = memory_input.shape[0]
+        #shape of layer input: [T, d_model]
+        q_flat: Tensor = self.decoder_q_proj(layer_input)
+        kv_flat: Tensor = self.encoder_kv_proj(memory_input)
+        #shape of _qkv: [T, 2 * n_head * d_head]
+        assert q_flat.shape == Size([T_DECODER, 1 * self.n_head * self.d_head])
+        assert kv_flat.shape == Size([T_ENCODER, 2 * self.n_head * self.d_head])
+
+        q = q_flat.reshape(T_DECODER, 1, self.n_head, self.d_head)
+        kv = kv_flat.reshape(T_ENCODER, 2, self.n_head, self.d_head)
+
+        q = q[:, 0, :, :]
+        k = kv[:, 0, :, :]
+        v = kv[:, 1, :, :]
+
+        # max_seq_length_in_batch = (cu_seq_lengths[1:] - cu_seq_lengths[:-1]).max()
+        
+        attention_output: Tensor = flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=layer_cu_seq_lengths,
+            cu_seqlens_k=memory_cu_seq_lengths,
+            # max_seqlen_q=max_seq_length_in_batch,
+            # max_seqlen_k=max_seq_length_in_batch,
+            max_seqlen_q=self.max_seq_length,
+            max_seqlen_k=self.max_seq_length,
+            dropout_p=self.train_attention_dropout_p if self.training else 0,
+            causal=False, #False for cross attention
+        )
+        #shape of attention output: [T, n_head, d_head]
+        layer_output: Tensor = self.o_proj(attention_output.view(T_DECODER, self.d_model))
+        return layer_output
+
+class SwigGLUFFN(Module):
+    def __init__(self, d_model: int, d_ffn: int):
+        super().__init__()
+
+        # We fuse the Gate projection and the Up (Input) projection
+        # into a single linear layer. 
+        # Input: dim -> Output: 2 * hidden_dim
+        self.w_gate_up = Linear(d_model, 2 * d_ffn, bias=False)
+        
+        # The down projection (output)
+        self.w_down = Linear(d_ffn, d_model, bias=False)
+
+    def forward(self, x: Tensor):
+        # 1. Project input to double the hidden dimension
+        projected = self.w_gate_up(x)
+        
+        # 2. Split the tensor into two parts: 
+        # one for the gate, one for the value.
+        # chunk(2, dim=-1) splits the last dimension into 2 pieces.
+        x_gate, x_val = projected.chunk(2, dim=-1)
+        
+        # 3. Apply SiLU (Swish with beta=1) to the gate, 
+        # then multiply element-wise with the value.
+        # Finally, project back down to the original dimension.
+        return self.w_down(F.silu(x_gate) * x_val)
+
+class TransformerBlock(Module):
+    def __init__(self, d_model: int, inner: Union[MultiHeadSelfAttention, SwigGLUFFN]):
+        super().__init__()
+
+        self.inner = inner
+        self.pre_norm = RMSNorm(normalized_shape=d_model)
+    
+    def forward(self, x: Tensor, cu_seq_lengths: Tensor, position_ids: Tensor):
+        pre_normed: Tensor = self.pre_norm(x)
+        if isinstance(self.inner, MultiHeadSelfAttention):
+            layer_out: Tensor = self.inner(pre_normed, cu_seq_lengths=cu_seq_lengths, position_ids=position_ids)
+        elif isinstance(self.inner, SwigGLUFFN):
+            layer_out: Tensor = self.inner(pre_normed)
+        else:
+            raise Exception(f"inner type {type(self.inner)} is not implemented.")
+        return layer_out
+
+
+class MyTransformerDecoder(Module):
+    def __init__(self, d_model: int, n_layer: int, n_head: int, d_ffn: int, max_seq_length: int, rope_base: int = 10000, scale_base: Optional[float] = None, train_attention_dropout_p: float = 0.1):
+        super().__init__()
+        
+        self.d_model = d_model
+        self.n_layer = n_layer
+        self.n_head = n_head
+        self.max_seq_length = max_seq_length
+
+        self.layers = ModuleList(
+            [
+                TransformerBlock(d_model=d_model, inner=MultiHeadSelfAttention(d_model=d_model, n_head=n_head, is_causal=True, max_seq_length=max_seq_length, rope_base=rope_base, scale_base=scale_base, train_attention_dropout_p=train_attention_dropout_p)) if layer_index % 2 == 0
+                else TransformerBlock(d_model=d_model, inner=SwigGLUFFN(d_model=d_model, d_ffn=d_ffn))
+
+                for layer_index in range(self.n_layer * 2)
+            ]
+        )
+    
+    def forward(self, x: Tensor, cu_seq_lengths: Tensor, position_ids: Tensor):
+        x = x
+        for layer in self.layers:
+            layer: TransformerBlock
+            y: Tensor = layer(x=x, cu_seq_lengths=cu_seq_lengths, position_ids=position_ids)
+            x = x + y # Residual connection
+        return x
+
