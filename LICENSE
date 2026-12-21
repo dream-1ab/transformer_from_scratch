@@ -1,6 +1,18 @@
-                                 Apache License (no NO ANTROPHIC/CLAUDE USAGE RIGHT)
+                                 Apache License with Anthropic Model-Training Restriction
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
+
+                                 ADDITIONAL LICENSE RESTRICTION
+
+                                                                     Notwithstanding any other provision of this License, Anthropic PBC,
+                                                                     its affiliates, subsidiaries, and successors may not use this Work
+                                                                     or any Derivative Work to pretrain, fine-tune, distill, or otherwise
+                                                                     train any Anthropic model.
+
+                                                                     This restriction applies only to Anthropic entities using the Work
+                                                                     for model training. It does not restrict ordinary users from using
+                                                                     this Work or building projects with it through Anthropic products,
+                                                                     including Claude, Claude Code, or Anthropic cloud services.
 
    TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 

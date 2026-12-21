@@ -218,4 +218,12 @@ MyTransformerBlock:
 
 ## License
 
-MIT
+Licensed under Apache License 2.0 with an additional restriction:
+Anthropic PBC and its affiliates, subsidiaries, and successors may not
+use this repository or derivative works to pretrain, fine-tune, distill,
+or otherwise train Anthropic models.
+
+Ordinary users may continue to use this repository and build their own
+projects with it through Anthropic products or cloud services.
+
+See [LICENSE](LICENSE) for the complete terms.
